@@ -1,16 +1,53 @@
-use std::{fmt, hash::Hash, str::FromStr};
+use std::{fmt, hash::Hash, ops::Range, str::FromStr};
 
+use line_span::LineSpanExt;
 use winnow::{
-    ascii::{float, line_ending, space0, Caseless},
-    combinator::{alt, delimited, eof, opt, preceded, repeat_till},
-    error::{ErrMode, Result, StrContext},
+    ascii::{float, line_ending, Caseless},
+    combinator::{alt, eof, opt, preceded, repeat_till},
+    error::{ErrMode, StrContext},
     seq,
-    stream::{AsBStr, AsChar, Compare, ParseSlice, Stream, StreamIsPartial},
+    stream::{AsBStr, AsChar, Compare, Location, ParseSlice, Stream, StreamIsPartial},
     token::{any, take_till, take_while},
     LocatingSlice, ModalResult, Parser,
 };
 
-use crate::error::{self, Error};
+/// Byte offsets are half-open and line numbers are one-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub bytes: Range<usize>,
+    pub line: usize,
+    pub end_line: usize,
+}
+
+impl Span {
+    #[allow(dead_code)] // Used by consumers that render source context for a span.
+    pub fn source_line_range(&self, source: &str) -> Range<usize> {
+        source.find_line_range(self.bytes.start)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedToken {
+    pub token: Token,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("[line {}] Error: {}", .span.line, .kind)]
+pub struct LexError {
+    pub span: Span,
+    pub kind: LexErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum LexErrorKind {
+    #[error("Unexpected character: {0}")]
+    Unexpected(char),
+    #[error("Unterminated string.")]
+    Unterminated,
+    #[error("Lexer failure: {0}")]
+    Parser(String),
+}
 
 /// Token represents a single token in the input.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +98,6 @@ pub enum Token {
     While,
 
     Newline,
-    Unexpected(usize, String),
     Unterminated(usize),
 
     Eof,
@@ -136,7 +172,10 @@ impl Token {
         )
             .take()
             .map(|s: S::Slice| {
-                Self::Identifier(std::str::from_utf8(s.as_bstr()).unwrap().to_string())
+                let text = std::str::from_utf8(s.as_bstr()).unwrap();
+                Self::keyword
+                    .parse(text)
+                    .unwrap_or_else(|_| Self::Identifier(text.to_string()))
             })
             .parse_next(input)
     }
@@ -148,22 +187,27 @@ impl Token {
         S::Token: AsChar + Clone,
     {
         alt((
-            "and".value(Token::And),
-            "class".value(Token::Class),
-            "else".value(Token::Else),
-            "false".value(Token::False),
-            "for".value(Token::For),
-            "fun".value(Token::Fun),
-            "if".value(Token::If),
-            "nil".value(Token::Nil),
-            "or".value(Token::Or),
-            "print".value(Token::Print),
-            "return".value(Token::Return),
-            "super".value(Token::Super),
-            "this".value(Token::This),
-            "true".value(Token::True),
-            "var".value(Token::Var),
-            "while".value(Token::While),
+            // Splitting into two alts since winnow doesn't support so many branches
+            alt((
+                "and".value(Token::And),
+                "class".value(Token::Class),
+                "else".value(Token::Else),
+                "false".value(Token::False),
+                "for".value(Token::For),
+                "fun".value(Token::Fun),
+                "if".value(Token::If),
+                "nil".value(Token::Nil),
+            )),
+            alt((
+                "or".value(Token::Or),
+                "print".value(Token::Print),
+                "return".value(Token::Return),
+                "super".value(Token::Super),
+                "this".value(Token::This),
+                "true".value(Token::True),
+                "var".value(Token::Var),
+                "while".value(Token::While),
+            )),
         ))
         .parse_next(input)
     }
@@ -180,45 +224,146 @@ impl Token {
         S::Token: AsChar + Clone,
         S::IterOffsets: Clone,
     {
-        delimited(
-            space0,
+        alt((
+            Self::comment,
+            Self::string,
+            Self::identifier,
+            // Single character tokens
             alt((
-                Self::comment,
-                Self::string,
-                Self::keyword,
-                // Single character tokens
-                alt((
-                    "(".value(Token::LeftParen),
-                    ")".value(Token::RightParen),
-                    "{".value(Token::LeftBrace),
-                    "}".value(Token::RightBrace),
-                    ".".value(Token::Dot),
-                    ",".value(Token::Comma),
-                    "-".value(Token::Minus),
-                    "+".value(Token::Plus),
-                    "*".value(Token::Star),
-                    "/".value(Token::Slash),
-                    ";".value(Token::Semicolon),
-                )),
-                alt((
-                    // Must come before later substring tokens
-                    "==".value(Token::EqualEqual),
-                    "!=".value(Token::BangEqual),
-                    "<=".value(Token::LessEqual),
-                    ">=".value(Token::GreaterEqual),
-                    // Must come after the multi-char tokens
-                    "=".value(Token::Equal),
-                    "!".value(Token::Bang),
-                    "<".value(Token::Less),
-                    ">".value(Token::Greater),
-                )),
-                Self::number,
-                Self::identifier,
-                line_ending.value(Token::Newline),
+                "(".value(Token::LeftParen),
+                ")".value(Token::RightParen),
+                "{".value(Token::LeftBrace),
+                "}".value(Token::RightBrace),
+                ".".value(Token::Dot),
+                ",".value(Token::Comma),
+                "-".value(Token::Minus),
+                "+".value(Token::Plus),
+                "*".value(Token::Star),
             )),
-            space0,
-        )
+            // Single character overflow
+            alt(("/".value(Token::Slash), ";".value(Token::Semicolon))),
+            alt((
+                // Must come before later substring tokens
+                "==".value(Token::EqualEqual),
+                "!=".value(Token::BangEqual),
+                "<=".value(Token::LessEqual),
+                ">=".value(Token::GreaterEqual),
+                // Must come after the multi-char tokens
+                "=".value(Token::Equal),
+                "!".value(Token::Bang),
+                "<".value(Token::Less),
+                ">".value(Token::Greater),
+            )),
+            Self::number,
+            line_ending.value(Token::Newline),
+        ))
         .parse_next(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tokenize, LexErrorKind, Token};
+
+    #[test]
+    fn lexes_located_literals_and_keyword_prefix_identifiers() {
+        let source = "  var orchid = 12.5;\n\"hé\nthere\" whileLoop";
+        let tokens = tokenize(source)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(tokens[0].token, Token::Var);
+        assert_eq!(tokens[0].span.bytes, 2..5);
+        assert_eq!(tokens[1].token, Token::Identifier("orchid".into()));
+        assert_eq!(
+            &source[tokens[1].span.source_line_range(source)],
+            "  var orchid = 12.5;"
+        );
+        assert_eq!(tokens[3].token, Token::Number("12.5".into(), 12.5));
+        assert_eq!(tokens[5].token, Token::StringLiteral("hé\nthere".into()));
+        assert_eq!((tokens[5].span.line, tokens[5].span.end_line), (2, 3));
+        assert_eq!(&source[tokens[5].span.bytes.clone()], "\"hé\nthere\"");
+        assert_eq!(tokens[6].token, Token::Identifier("whileLoop".into()));
+        assert_eq!(tokens[6].span.line, 3);
+        assert_eq!(tokens[7].token, Token::Eof);
+        assert_eq!(tokens[7].span.bytes, source.len()..source.len());
+        assert_eq!(tokens[7].span.line, 3);
+    }
+
+    #[test]
+    fn tracks_lines_across_comments_crlf_and_eof() {
+        let source = "// comment\r\ntrue\n\nfalse  ";
+        let tokens = tokenize(source)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(tokens[0].token, Token::True);
+        assert_eq!(tokens[0].span.line, 2);
+        assert_eq!(tokens[1].token, Token::False);
+        assert_eq!(tokens[1].span.line, 4);
+        assert_eq!(tokens[2].token, Token::Eof);
+        assert_eq!(tokens[2].span.bytes, source.len()..source.len());
+        assert_eq!(tokens[2].span.line, 4);
+        assert_eq!(&source[tokens[2].span.source_line_range(source)], "false  ");
+    }
+
+    #[test]
+    fn reports_errors_and_continues_after_unexpected_character() {
+        let mut tokens = tokenize("@é;\n\"unfinished");
+        let error = tokens.next().unwrap().unwrap_err();
+        assert_eq!(error.kind, LexErrorKind::Unexpected('@'));
+        assert_eq!(error.span.bytes, 0..1);
+        assert_eq!(error.span.line, 1);
+        assert_eq!(
+            tokens.next().unwrap().unwrap().token,
+            Token::Identifier("é".into())
+        );
+        assert_eq!(tokens.next().unwrap().unwrap().token, Token::Semicolon);
+        let error = tokens.next().unwrap().unwrap_err();
+        assert_eq!(error.kind, LexErrorKind::Unterminated);
+        assert_eq!(error.span.line, 2);
+        assert_eq!(error.to_string(), "[line 2] Error: Unterminated string.");
+        let eof = tokens.next().unwrap().unwrap();
+        assert_eq!(eof.token, Token::Eof);
+        assert_eq!(eof.span.line, 2);
+        assert!(tokens.next().is_none());
+    }
+
+    #[test]
+    fn parses_keyword_and_punctuation_alternatives() {
+        let cases = [
+            ("and", Token::And),
+            ("class", Token::Class),
+            ("else", Token::Else),
+            ("false", Token::False),
+            ("for", Token::For),
+            ("fun", Token::Fun),
+            ("if", Token::If),
+            ("nil", Token::Nil),
+            ("or", Token::Or),
+            ("print", Token::Print),
+            ("return", Token::Return),
+            ("super", Token::Super),
+            ("this", Token::This),
+            ("true", Token::True),
+            ("var", Token::Var),
+            ("while", Token::While),
+            ("(", Token::LeftParen),
+            (")", Token::RightParen),
+            ("{", Token::LeftBrace),
+            ("}", Token::RightBrace),
+            (".", Token::Dot),
+            (",", Token::Comma),
+            ("-", Token::Minus),
+            ("+", Token::Plus),
+            ("*", Token::Star),
+            ("/", Token::Slash),
+            (";", Token::Semicolon),
+        ];
+
+        for (source, expected) in cases {
+            let mut input = source;
+            assert_eq!(Token::parser(&mut input).unwrap(), expected, "{source}");
+            assert!(input.is_empty(), "unconsumed input for {source}");
+        }
     }
 }
 
@@ -269,61 +414,62 @@ impl fmt::Display for Token {
 
             Token::Newline => Ok(()),
             Token::Eof => write!(f, "EOF  null"),
-            Token::Unexpected(line, s) => {
-                write!(f, "[line {line}] Error: Unexpected character: {s}")
-            }
             Token::Unterminated(line) => write!(f, "[line {line}] Error: Unterminated string."),
         }
     }
 }
 
-pub fn tokenize(input: &str) -> Result<(), error::Error<LocatingSlice<&str>>> {
-    let mut input = LocatingSlice::new(input);
+pub fn tokenize(
+    source: &str,
+) -> impl Iterator<Item = std::result::Result<SpannedToken, LexError>> + '_ {
+    let mut input = LocatingSlice::new(source);
     let mut line = 1;
-    let mut errors = false;
-    let mut iter = std::iter::from_fn(|| {
-        if input.is_empty() {
-            return None;
+    let mut stopped = false;
+    let mut emitted_eof = false;
+    std::iter::from_fn(move || loop {
+        while matches!(input.peek_token(), Some(' ' | '\t' | '\r')) {
+            input.next_token();
         }
-        match Token::parser.parse_next(&mut input) {
-            Ok(Token::Newline) => {
-                line += 1;
-                Some(Token::Newline)
+        if input.is_empty() || stopped {
+            if emitted_eof {
+                return None;
             }
-            Ok(Token::Unterminated(_)) => {
-                errors = true;
-                Some(Token::Unterminated(line))
-            }
-            Ok(token) => Some(token),
-            Err(ErrMode::Cut(e)) => {
-                eprintln!("Cut: {e:?}");
-                None
-            }
-            Err(ErrMode::Incomplete(e)) => {
-                eprintln!("Incomplete: {e:?}");
-                None
-            }
+            emitted_eof = true;
+            let offset = input.current_token_start();
+            return Some(Ok(SpannedToken {
+                token: Token::Eof,
+                span: Span {
+                    bytes: offset..offset,
+                    line,
+                    end_line: line,
+                },
+            }));
+        }
+        let start = input.current_token_start();
+        let start_line = line;
+        let token = match Token::parser.parse_next(&mut input) {
+            Ok(Token::Unterminated(_)) => Err(LexErrorKind::Unterminated),
+            Ok(token) => Ok(token),
             Err(ErrMode::Backtrack(_)) => {
-                let slice = input.next_token()?;
-                errors = true;
-                Some(Token::Unexpected(line, slice.to_string()))
+                let character = input.next_token()?;
+                Err(LexErrorKind::Unexpected(character))
             }
-        }
-    });
-
-    for token in &mut iter {
+            Err(error) => {
+                stopped = true;
+                Err(LexErrorKind::Parser(format!("{error:?}")))
+            }
+        };
+        let end = input.current_token_start();
+        line += source[start..end].bytes().filter(|&b| b == b'\n').count();
+        let span = Span {
+            bytes: start..end,
+            line: start_line,
+            end_line: line,
+        };
         match token {
-            Token::Newline => {}
-            Token::Unexpected(_, _) | Token::Unterminated(_) => eprintln!("{}", token),
-            Token::Eof => break,
-            _ => println!("{}", token),
+            Ok(Token::Newline) => continue,
+            Ok(token) => return Some(Ok(SpannedToken { token, span })),
+            Err(kind) => return Some(Err(LexError { kind, span })),
         }
-    }
-    println!("{}", Token::Eof);
-
-    if errors {
-        Err(Error::Tokenize("Tokenization failed".into()))
-    } else {
-        Ok(())
-    }
+    })
 }

@@ -48,13 +48,13 @@ impl Evaluate for Expr {
                 Ok(value)
             }
             Self::FnCall(expr, args) => {
-                log::trace!("Function call: {expr}({args:#?})");
+                tracing::trace!("Function call: {expr}({args:#?})");
                 let args = args
                     .iter()
                     .map(|e| e.evaluate(env))
                     .collect::<Result<Vec<_>, _>>()?;
                 let callable = expr.evaluate(env)?;
-                log::trace!("Callable: {callable}");
+                tracing::trace!("Callable: {callable}");
                 match callable {
                     Value::NativeCallable(n, f) => {
                         // TODO: Add currying
@@ -77,7 +77,7 @@ impl Evaluate for Expr {
                         let fn_env = parent_env.child();
                         zip(names.iter(), args.iter())
                             .for_each(|(name, arg)| fn_env.declare(name, arg.clone()));
-                        log::debug!("Function env: {fn_env:#?}");
+                        tracing::debug!("Function env: {fn_env:#?}");
                         let stmt = Arc::unwrap_or_clone(stmt);
                         let result = stmt.evaluate(&fn_env);
                         if let Err(EvaluateError::Return(n)) = result {
@@ -506,21 +506,21 @@ impl Evaluate for Binary {
             }),
             Self::Or(l, r) => {
                 let a = l.evaluate(env)?;
-                log::debug!("Or: {a}");
+                tracing::debug!("Or: {a}");
                 Ok(if bool::from(&a) {
                     a
                 } else {
                     let b = r.evaluate(env)?;
-                    log::debug!("Or false: {b}");
+                    tracing::debug!("Or false: {b}");
                     b
                 })
             }
             Self::And(l, r) => {
                 let a = l.evaluate(env)?;
-                log::debug!("And: {a}");
+                tracing::debug!("And: {a}");
                 Ok(if bool::from(&a) {
                     let b = r.evaluate(env)?;
-                    log::debug!("And true: {b}");
+                    tracing::debug!("And true: {b}");
                     b
                 } else {
                     a

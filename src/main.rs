@@ -42,8 +42,17 @@ fn main() {
                 eprintln!("Failed to read file {}", filename.display());
                 String::new()
             });
-            let res = token::tokenize(&file_contents);
-            if res.is_err() {
+            let mut has_errors = false;
+            for result in token::tokenize(&file_contents) {
+                match result {
+                    Ok(token) => println!("{}", token.token),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        has_errors = true;
+                    }
+                }
+            }
+            if has_errors {
                 std::process::exit(65);
             }
         }
@@ -71,8 +80,8 @@ fn main() {
                 eprintln!("Failed to parse file {}", res.unwrap_err());
                 std::process::exit(65);
             };
-            let mut env = Context::new();
-            let res = expr.evaluate(&mut env);
+            let env = Context::new();
+            let res = expr.evaluate(&env);
             let Ok(result) = res else {
                 eprintln!("Failed to evaluate file {}", res.unwrap_err());
                 std::process::exit(70);
@@ -86,13 +95,16 @@ fn main() {
                 String::new()
             });
             let res = parser::ast::parse(&file_contents);
-            let Ok(ast) = res else {
-                eprintln!("Failed to parse file {}", res.unwrap_err());
-                std::process::exit(65);
+            let ast = match res {
+                Ok(ast) => ast,
+                _ => {
+                    eprintln!("Failed to parse file {}", res.unwrap_err());
+                    std::process::exit(65);
+                }
             };
             let res = ast.run();
-            if res.is_err() {
-                eprintln!("Failed to run file {}", res.unwrap_err());
+            if let Err(err) = res {
+                eprintln!("Failed to run file {err}");
                 std::process::exit(70);
             };
         }

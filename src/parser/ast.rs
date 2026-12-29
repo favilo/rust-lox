@@ -1,15 +1,14 @@
 use std::iter::once;
 
 use winnow::{
-    combinator::{alt, backtrack_err, delimited, opt, preceded, repeat, terminated, trace},
-    error::ErrMode,
+    combinator::{alt, delimited, opt, preceded, repeat, terminated, trace},
     seq,
     stream::Stream,
     ModalResult, Parser,
 };
 
 use crate::{
-    error::{Error, EvaluateError, ParseError},
+    error::{Error, EvaluateError},
     interpreter::Context,
     parser::whitespace1,
 };
@@ -118,27 +117,27 @@ impl Evaluate for Statement {
     {
         match self {
             Statement::Expr(expr) => {
-                log::trace!("evaluate: {}", expr);
+                tracing::trace!("evaluate: {}", expr);
                 expr.evaluate(env)
             }
             Statement::Print(expr) => {
-                log::trace!("print: {}", expr);
+                tracing::trace!("print: {}", expr);
                 println!("{}", expr.evaluate(env)?);
                 Ok(Value::Nil)
             }
             Statement::Var(name, expr) => {
-                log::trace!("var: {} = {}", name, expr);
+                tracing::trace!("var: {} = {}", name, expr);
                 let value = expr.evaluate(env)?;
                 env.declare(name, value.clone());
-                log::debug!("define: {} = {:?}", name, value);
-                log::debug!("environment: {:?}", env);
+                tracing::debug!("define: {} = {:?}", name, value);
+                tracing::debug!("environment: {:?}", env);
                 Ok(value)
             }
             Statement::Block(statements) => {
-                log::trace!("block: {:?}", statements);
+                tracing::trace!("block: {:?}", statements);
                 let mut last = Value::Nil;
                 let block_env = env.child();
-                log::debug!("block environment: {:?}", block_env);
+                tracing::debug!("block environment: {:?}", block_env);
                 for statement in statements {
                     let result = statement.evaluate(&block_env);
                     last = result?;
@@ -146,7 +145,7 @@ impl Evaluate for Statement {
                 Ok(last)
             }
             Statement::If(condition, true_s, false_s) => {
-                log::trace!("if: {} {} {}", condition, true_s, false_s.is_some());
+                tracing::trace!("if: {} {} {}", condition, true_s, false_s.is_some());
                 let condition = bool::from(condition.evaluate(env)?);
                 if condition {
                     true_s.evaluate(env)
@@ -157,7 +156,7 @@ impl Evaluate for Statement {
                 }
             }
             Statement::While(condition, stmt) => {
-                log::trace!("while: {} {}", condition, stmt);
+                tracing::trace!("while: {} {}", condition, stmt);
                 let mut last = Value::Nil;
                 while bool::from(condition.evaluate(env)?) {
                     last = stmt.evaluate(env)?;
@@ -165,7 +164,7 @@ impl Evaluate for Statement {
                 Ok(last)
             }
             Statement::For(init, condition, increment, body) => {
-                log::trace!("for: {:?} {:?} {:?} {:?}", init, condition, increment, body);
+                tracing::trace!("for: {:?} {:?} {:?} {:?}", init, condition, increment, body);
                 let for_env = env.child();
                 let mut last = Value::Nil;
                 if let Some(init) = init {
@@ -180,20 +179,20 @@ impl Evaluate for Statement {
                 Ok(last)
             }
             Statement::Return(expr) => {
-                log::trace!("return: {}", expr);
+                tracing::trace!("return: {}", expr);
                 Err(EvaluateError::Return(expr.evaluate(env)?))
             }
             Statement::Function(name, params, body) => {
-                log::trace!("function: {name}({}) {body}", params.join(", "));
+                tracing::trace!("function: {name}({}) {body}", params.join(", "));
                 let value = Value::Callable(
                     name.to_string(),
                     params.clone(),
                     body.clone().into(),
                     env.child(),
                 );
-                log::debug!("define: {name} = {value:#?}");
+                tracing::debug!("define: {name} = {value:#?}");
                 env.set(name, value.clone());
-                log::debug!("function definition global env: {env:?}");
+                tracing::debug!("function definition global env: {env:?}");
 
                 Ok(value)
             }

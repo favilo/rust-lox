@@ -3,14 +3,15 @@ name = "codecrafters-interpreter"
 version = "0.1.0"
 authors = ["Codecrafters <hello@codecrafters.io>"]
 edition = "2021"
-rust-version = "1.80"
 
 [dependencies]
-anyhow = "1.0.96"                                # error handling
-bytes = "1.10.0"                                  # helps manage buffers
+# bytes = { version = "1.10.0" }
 clap = { version = "4.5.31", features = ["derive"] }                                  # helsp manage command line arguments
-env_logger = "0.11.6"
+env_logger = "0.11.13"
+tracing = { version = "0.1.45" }
+winnow = "1.0.5"
 line-span = "0.1.5"
-log = "0.4.26"
-thiserror = "2.0.11"                             # error handling
-winnow = "0.7.3"
+thiserror = "2.0.11"
+
+[dev-dependencies]
+anyhow = { version = "1.0.96" }

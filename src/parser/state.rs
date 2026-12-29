@@ -120,8 +120,8 @@ impl<I: Stream> Stream for Stateful<I> {
     }
 
     #[inline(always)]
-    fn raw(&self) -> &dyn std::fmt::Debug {
-        &self.input
+    fn trace(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.input.trace(f)
     }
 }
 
