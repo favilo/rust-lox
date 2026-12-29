@@ -95,12 +95,9 @@ fn main() {
                 String::new()
             });
             let res = parser::ast::parse(&file_contents);
-            let ast = match res {
-                Ok(ast) => ast,
-                _ => {
-                    eprintln!("Failed to parse file {}", res.unwrap_err());
-                    std::process::exit(65);
-                }
+            let Ok(ast) = res else {
+                eprintln!("Failed to parse file {}", res.unwrap_err());
+                std::process::exit(65);
             };
             let res = ast.run();
             if let Err(err) = res {

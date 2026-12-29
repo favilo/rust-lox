@@ -1,4 +1,11 @@
-use std::{fmt, hash::Hash, ops::Range, str::FromStr};
+use std::{
+    borrow::Cow,
+    fmt,
+    hash::Hash,
+    mem,
+    ops::{self, Range},
+    str::FromStr,
+};
 
 use line_span::LineSpanExt;
 use winnow::{
@@ -6,13 +13,16 @@ use winnow::{
     combinator::{alt, eof, opt, preceded, repeat_till},
     error::{ErrMode, StrContext},
     seq,
-    stream::{AsBStr, AsChar, Compare, Location, ParseSlice, Stream, StreamIsPartial},
+    stream::{
+        AsBStr, AsChar, Compare, CompareResult, ContainsToken, Location, ParseSlice, Stream,
+        StreamIsPartial,
+    },
     token::{any, take_till, take_while},
     LocatingSlice, ModalResult, Parser,
 };
 
 /// Byte offsets are half-open and line numbers are one-based.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Span {
     pub bytes: Range<usize>,
     pub line: usize,
@@ -30,6 +40,84 @@ impl Span {
 pub struct SpannedToken {
     pub token: Token,
     pub span: Span,
+}
+
+impl Compare<&'_ Token> for SpannedToken {
+    fn compare(&self, t: &'_ Token) -> CompareResult {
+        if mem::discriminant(&self.token) == mem::discriminant(t) {
+            CompareResult::Ok(1)
+        } else {
+            CompareResult::Error
+        }
+    }
+}
+
+impl Compare<&'_ SpannedToken> for &Token {
+    fn compare(&self, t: &'_ SpannedToken) -> CompareResult {
+        if mem::discriminant(*self) == mem::discriminant(&t.token) {
+            CompareResult::Ok(1)
+        } else {
+            CompareResult::Error
+        }
+    }
+}
+
+impl ops::Deref for SpannedToken {
+    type Target = Token;
+
+    fn deref(&self) -> &Self::Target {
+        &self.token
+    }
+}
+
+impl ops::DerefMut for SpannedToken {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.token
+    }
+}
+
+impl AsRef<Token> for SpannedToken {
+    fn as_ref(&self) -> &Token {
+        &self.token
+    }
+}
+
+impl ContainsToken<&'_ SpannedToken> for Token {
+    fn contains_token(&self, token: &'_ SpannedToken) -> bool {
+        self == &token.token
+    }
+}
+
+impl ContainsToken<&'_ SpannedToken> for &'_ [Token] {
+    fn contains_token(&self, token: &'_ SpannedToken) -> bool {
+        self.contains(&token.token)
+    }
+}
+
+impl<const N: usize> ContainsToken<&'_ SpannedToken> for &'_ [Token; N] {
+    fn contains_token(&self, token: &'_ SpannedToken) -> bool {
+        self.contains(&token.token)
+    }
+}
+
+impl<const N: usize> ContainsToken<&'_ SpannedToken> for [Token; N] {
+    fn contains_token(&self, token: &'_ SpannedToken) -> bool {
+        self.contains(&token.token)
+    }
+}
+
+impl fmt::Display for SpannedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} [{}..{}] (line {}..{})",
+            self.token,
+            self.span.bytes.start,
+            self.span.bytes.end,
+            self.span.line,
+            self.span.end_line
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -104,6 +192,51 @@ pub enum Token {
 }
 
 impl Token {
+    /// Return the spelling represented by a token, excluding EOF and errors.
+    pub fn lexeme(&self) -> Option<Cow<'_, str>> {
+        let text = match self {
+            Self::LeftParen => "(",
+            Self::RightParen => ")",
+            Self::LeftBrace => "{",
+            Self::RightBrace => "}",
+            Self::Dot => ".",
+            Self::Comma => ",",
+            Self::Minus => "-",
+            Self::Plus => "+",
+            Self::Star => "*",
+            Self::Slash => "/",
+            Self::Semicolon => ";",
+            Self::Equal => "=",
+            Self::EqualEqual => "==",
+            Self::Bang => "!",
+            Self::BangEqual => "!=",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+            Self::StringLiteral(value) => return Some(Cow::Owned(format!("\"{value}\""))),
+            Self::Number(text, _) | Self::Identifier(text) => text,
+            Self::And => "and",
+            Self::Class => "class",
+            Self::Else => "else",
+            Self::False => "false",
+            Self::For => "for",
+            Self::Fun => "fun",
+            Self::If => "if",
+            Self::Nil => "nil",
+            Self::Or => "or",
+            Self::Print => "print",
+            Self::Return => "return",
+            Self::Super => "super",
+            Self::This => "this",
+            Self::True => "true",
+            Self::Var => "var",
+            Self::While => "while",
+            Self::Newline | Self::Eof | Self::Unterminated(_) => return None,
+        };
+        Some(Cow::Borrowed(text))
+    }
+
     fn comment<S>(input: &mut S) -> ModalResult<Self>
     where
         for<'a> S: Stream + StreamIsPartial + Compare<&'a str>,

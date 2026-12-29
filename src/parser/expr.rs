@@ -1,26 +1,23 @@
 use std::{
-    hash::Hash,
     iter::{once, zip},
     sync::Arc,
 };
 use winnow::{
-    ascii::{digit1, Caseless},
-    combinator::{alt, cut_err, delimited, empty, fail, opt, preceded, repeat, terminated, trace},
+    combinator::{alt, delimited, empty, fail, opt, preceded, repeat, terminated, trace},
     dispatch,
-    error::{ErrMode, ParserError},
-    seq,
-    stream::{AsBStr, AsChar, Compare, ParseSlice, Stream, StreamIsPartial},
-    token::{any, one_of, take_till, take_while},
+    error::ParserError,
+    stream::{Stream, StreamIsPartial, TokenSlice},
+    token::{any, one_of},
     ModalResult, Parser,
 };
 
 use crate::{
     error::{Error, EvaluateError},
     interpreter::Context,
-    parser::state::{State, Stateful},
+    token::{tokenize, SpannedToken, Token},
 };
 
-use super::{parse_error, whitespace, Evaluate, Input, Value};
+use super::{parse_error, Evaluate, Input, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -115,25 +112,24 @@ impl std::fmt::Display for Expr {
 }
 
 impl Expr {
-    pub fn parser<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error<'s, Input<'s>>> {
-        trace(
-            "expr",
-            delimited(
-                whitespace,
-                alt((Expr::assignment, Expr::logical_or)),
-                whitespace,
-            ),
-        )
-        .parse_next(input)
+    pub fn parser<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error> {
+        trace("expr", alt((Expr::assignment, Expr::logical_or))).parse_next(input)
     }
 
-    pub fn assignment<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
-        seq!(Literal::identifier, _: whitespace, _: "=", _: whitespace, Expr::parser)
-            .map(|(id, e)| Expr::Assignment(id, Box::new(e)))
+    pub fn assignment<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
+        (
+            Literal::identifier.map(|l| match l {
+                Literal::Id(id) => id,
+                _ => unreachable!(),
+            }),
+            one_of(Token::Equal).void(),
+            Expr::parser,
+        )
+            .map(|(id, (), e)| Expr::Assignment(id, Box::new(e)))
             .parse_next(input)
     }
 
-    pub fn logical_or<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn logical_or<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First comparison", Expr::logical_and).parse_next(input)?;
 
         trace(
@@ -141,21 +137,19 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    "or",
+                    one_of(Token::Or).void(),
                     alt((Expr::logical_and, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (_, val): (<Input as Stream>::Slice, Expr)| {
-                    Expr::Binary(Binary::Or(Box::new(acc), Box::new(val)))
-                },
+                |acc, ((), val)| Expr::Binary(Binary::Or(Box::new(acc), Box::new(val))),
             ),
         )
         .parse_next(input)
     }
 
-    pub fn logical_and<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn logical_and<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First comparison", Expr::equality).parse_next(input)?;
 
         trace(
@@ -163,21 +157,19 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    "and",
+                    one_of(Token::And).void(),
                     alt((Expr::equality, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (_, val): (<Input as Stream>::Slice, Expr)| {
-                    Expr::Binary(Binary::And(Box::new(acc), Box::new(val)))
-                },
+                |acc, ((), val)| Expr::Binary(Binary::And(Box::new(acc), Box::new(val))),
             ),
         )
         .parse_next(input)
     }
 
-    pub fn equality<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn equality<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First comparison", Expr::comparison).parse_next(input)?;
 
         trace(
@@ -185,15 +177,17 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    alt(("==", "!=")),
+                    one_of([Token::EqualEqual, Token::BangEqual]),
                     alt((Expr::comparison, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (op, val): (<Input as Stream>::Slice, Expr)| match op.as_bstr() {
-                    b"==" => Expr::Binary(Binary::Equals(Box::new(acc), Box::new(val))),
-                    b"!=" => Expr::Binary(Binary::NotEquals(Box::new(acc), Box::new(val))),
+                |acc, (op, val)| match op.as_ref() {
+                    Token::EqualEqual => Expr::Binary(Binary::Equals(Box::new(acc), Box::new(val))),
+                    Token::BangEqual => {
+                        Expr::Binary(Binary::NotEquals(Box::new(acc), Box::new(val)))
+                    }
                     _ => unreachable!(),
                 },
             ),
@@ -201,7 +195,7 @@ impl Expr {
         .parse_next(input)
     }
 
-    pub fn comparison<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn comparison<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First term", Expr::term).parse_next(input)?;
 
         trace(
@@ -209,17 +203,26 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    alt(("<=", ">=", "<", ">")),
+                    one_of([
+                        Token::LessEqual,
+                        Token::GreaterEqual,
+                        Token::Less,
+                        Token::Greater,
+                    ]),
                     alt((Expr::term, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (op, val): (<Input as Stream>::Slice, Expr)| match op.as_bstr() {
-                    b"<=" => Expr::Binary(Binary::LessEq(Box::new(acc), Box::new(val))),
-                    b">=" => Expr::Binary(Binary::GreaterEq(Box::new(acc), Box::new(val))),
-                    b"<" => Expr::Binary(Binary::LessThan(Box::new(acc), Box::new(val))),
-                    b">" => Expr::Binary(Binary::GreaterThan(Box::new(acc), Box::new(val))),
+                |acc, (op, val)| match op.as_ref() {
+                    Token::LessEqual => Expr::Binary(Binary::LessEq(Box::new(acc), Box::new(val))),
+                    Token::GreaterEqual => {
+                        Expr::Binary(Binary::GreaterEq(Box::new(acc), Box::new(val)))
+                    }
+                    Token::Less => Expr::Binary(Binary::LessThan(Box::new(acc), Box::new(val))),
+                    Token::Greater => {
+                        Expr::Binary(Binary::GreaterThan(Box::new(acc), Box::new(val)))
+                    }
                     _ => unreachable!(),
                 },
             ),
@@ -227,7 +230,7 @@ impl Expr {
         .parse_next(input)
     }
 
-    pub fn term<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn term<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First factor", Expr::factor).parse_next(input)?;
 
         trace(
@@ -235,15 +238,15 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    one_of(['+', '-']),
+                    one_of([Token::Plus, Token::Minus]),
                     alt((Expr::factor, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (op, val): (<Input as Stream>::Token, Expr)| match op.as_char() {
-                    '+' => Expr::Binary(Binary::Add(Box::new(acc), Box::new(val))),
-                    '-' => Expr::Binary(Binary::Sub(Box::new(acc), Box::new(val))),
+                |acc, (op, val): (<Input as Stream>::Token, Expr)| match op.as_ref() {
+                    Token::Plus => Expr::Binary(Binary::Add(Box::new(acc), Box::new(val))),
+                    Token::Minus => Expr::Binary(Binary::Sub(Box::new(acc), Box::new(val))),
                     _ => unreachable!(),
                 },
             ),
@@ -251,7 +254,7 @@ impl Expr {
         .parse_next(input)
     }
 
-    pub fn factor<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn factor<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = trace("First unary", Expr::unary).parse_next(input)?;
 
         trace(
@@ -259,15 +262,15 @@ impl Expr {
             repeat(
                 0..,
                 (
-                    one_of(['*', '/']),
+                    one_of([Token::Star, Token::Slash]),
                     alt((Expr::unary, parse_error("Expect expression."))),
                 ),
             )
             .fold(
                 move || init.clone(),
-                |acc, (op, val): (<Input as Stream>::Token, Expr)| match op.as_char() {
-                    '*' => Expr::Binary(Binary::Mul(Box::new(acc), Box::new(val))),
-                    '/' => Expr::Binary(Binary::Div(Box::new(acc), Box::new(val))),
+                |acc, (op, val): (<Input as Stream>::Token, Expr)| match op.as_ref() {
+                    Token::Star => Expr::Binary(Binary::Mul(Box::new(acc), Box::new(val))),
+                    Token::Slash => Expr::Binary(Binary::Div(Box::new(acc), Box::new(val))),
                     _ => unreachable!(),
                 },
             ),
@@ -275,7 +278,7 @@ impl Expr {
         .parse_next(input)
     }
 
-    pub fn unary<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn unary<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         #[derive(Debug, Clone, Copy)]
         enum Sign {
             Negate,
@@ -284,9 +287,9 @@ impl Expr {
 
         let operator = trace(
             "operator",
-            dispatch! {any.map(AsChar::as_char);
-                '-' => empty.value(Sign::Negate),
-                '!' => empty.value(Sign::Not),
+            dispatch! {any.map(|t: &SpannedToken| &t.token);
+                Token::Minus => empty.value(Sign::Negate),
+                Token::Bang => empty.value(Sign::Not),
                 _ => fail,
             },
         );
@@ -294,25 +297,29 @@ impl Expr {
         alt((
             trace(
                 "unary",
-                (
-                    delimited(whitespace, operator, whitespace),
-                    terminated(Expr::unary, whitespace),
-                )
-                    .map(|(neg, e)| match neg {
-                        Sign::Negate => Expr::Unary(Unary::Negate(Box::new(e))),
-                        Sign::Not => Expr::Unary(Unary::Not(Box::new(e))),
-                    }),
+                (operator, Expr::unary).map(|(neg, e)| match neg {
+                    Sign::Negate => Expr::Unary(Unary::Negate(Box::new(e))),
+                    Sign::Not => Expr::Unary(Unary::Not(Box::new(e))),
+                }),
             ),
             trace("no unary", Expr::call),
         ))
         .parse_next(input)
     }
 
-    pub fn call<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error<'s, Input<'s>>> {
+    pub fn call<'s>(input: &mut Input<'s>) -> ModalResult<Expr, Error> {
         let init = Expr::primary(input)?;
         trace(
             "function calls",
-            repeat(0.., delimited("(", Expr::arguments, (")", whitespace))).fold(
+            repeat(
+                0..,
+                delimited(
+                    one_of(Token::LeftParen),
+                    Expr::arguments,
+                    one_of(Token::RightParen),
+                ),
+            )
+            .fold(
                 move || init.clone(),
                 |acc, args: Vec<Expr>| Expr::FnCall(Box::new(acc), args),
             ),
@@ -320,7 +327,7 @@ impl Expr {
         .parse_next(input)
     }
 
-    fn arguments<'s>(input: &mut Input<'s>) -> ModalResult<Vec<Expr>, Error<'s, Input<'s>>> {
+    fn arguments<'s>(input: &mut Input<'s>) -> ModalResult<Vec<Expr>, Error> {
         let head = trace("first argument", opt(Expr::parser)).parse_next(input)?;
         let Some(head) = head else {
             return Ok(vec![]);
@@ -328,34 +335,27 @@ impl Expr {
 
         let rest: Vec<Expr> = trace(
             "rest of arguments",
-            repeat(0.., preceded((whitespace, ","), Expr::parser)),
+            repeat(0.., preceded(one_of(Token::Comma), Expr::parser)),
         )
         .parse_next(input)?;
         Ok(once(head).chain(rest).collect::<Vec<Expr>>())
     }
 
-    pub fn primary<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error<'s, Input<'s>>> {
+    pub fn primary<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error> {
         trace(
             "primary",
-            delimited(
-                whitespace,
-                alt((Expr::parenthesis, Literal::parser.map(Expr::Literal))),
-                whitespace,
-            ),
+            alt((Expr::parenthesis, Literal::parser.map(Expr::Literal))),
         )
         .parse_next(input)
     }
 
-    fn parenthesis<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error<'s, Input<'s>>> {
+    fn parenthesis<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error> {
         trace(
             "parenthesis",
-            preceded(
-                "(",
-                delimited(
-                    whitespace,
-                    terminated(Self::parser, whitespace),
-                    alt((")", parse_error("Expect expression."))),
-                ),
+            delimited(
+                one_of(Token::LeftParen),
+                Self::parser,
+                alt((one_of(Token::RightParen), parse_error("Expect expression."))),
             ),
         )
         .map(|e| Self::Group(Box::new(e)))
@@ -559,6 +559,16 @@ pub enum Literal {
     Id(String),
 }
 
+impl Literal {
+    pub(crate) fn as_string(self) -> Option<String> {
+        match self {
+            Self::String(s) => Some(s.to_string()),
+            Self::Id(id) => Some(id.to_string()),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for Literal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -655,118 +665,63 @@ impl Evaluate for Literal {
 }
 
 impl Literal {
-    pub(crate) fn parser<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error<'s, Input<'s>>> {
+    pub(crate) fn parser<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error> {
         trace(
             "literal",
-            delimited(
-                whitespace,
-                alt((
-                    "true".value(Self::True),
-                    "false".value(Self::False),
-                    "nil".value(Self::Nil),
-                    Self::number,
-                    Self::string,
-                    Self::identifier.map(Self::Id),
-                )),
-                whitespace,
-            ),
+            alt((
+                one_of(Token::True).value(Self::True),
+                one_of(Token::False).value(Self::False),
+                one_of(Token::Nil).value(Self::Nil),
+                Self::number,
+                Self::string,
+                Self::identifier,
+            )),
         )
         .parse_next(input)
     }
 
     fn number<S, E>(input: &mut S) -> ModalResult<Self, E>
     where
-        for<'a> S: Stream
-            + StreamIsPartial
-            + Compare<&'a str>
-            + Compare<Caseless<&'a str>>
-            + AsBStr
-            + Compare<char>,
-        S::Slice: Eq + Hash + AsBStr + ParseSlice<f64> + Clone,
-        S::Token: AsChar + Clone,
-        S::IterOffsets: Clone,
+        for<'a> S: Stream + StreamIsPartial,
+        S::Token: AsRef<Token> + Clone,
         E: ParserError<S>,
     {
-        trace("number", move |input: &mut S| {
-            let it = alt(((".", digit1).void(), (digit1, opt(('.', digit1))).void()))
-                .take()
-                .parse_next(input)?;
-            it.parse_slice()
-                .map(Self::Number)
-                .ok_or_else(|| ParserError::from_input(input))
-        })
+        trace(
+            "number",
+            any.verify_map(|token: S::Token| match token.as_ref() {
+                Token::Number(_, n) => Some(Self::Number(*n)),
+                _ => None,
+            }),
+        )
         .parse_next(input)
     }
 
     fn string<S, E>(input: &mut S) -> ModalResult<Self, E>
     where
-        for<'a> S: Stream
-            + StreamIsPartial
-            + Compare<&'a str>
-            + Compare<Caseless<&'a str>>
-            + AsBStr
-            + Compare<char>,
-        S::Slice: Eq + Hash + AsBStr + ParseSlice<f64> + Clone,
-        S::Token: AsChar + Clone,
+        for<'a> S: Stream + StreamIsPartial,
+        for<'a> S::Token: AsRef<Token> + Clone,
         S::IterOffsets: Clone,
         E: ParserError<S>,
     {
         trace(
             "string",
-            preceded("\"", cut_err(terminated(take_till(0.., '"'), "\""))),
+            any.verify_map(|token: S::Token| match token.as_ref() {
+                Token::StringLiteral(s) => Some(Self::String(s.clone())),
+                _ => None,
+            }),
         )
-        .map(|s: S::Slice| Self::String(std::str::from_utf8(s.as_bstr()).unwrap().to_string()))
         .parse_next(input)
     }
 
-    pub(crate) fn word<'s>(input: &mut Input<'s>) -> ModalResult<String, Error<'s, Input<'s>>> {
+    pub(crate) fn identifier<'s>(input: &mut Input<'s>) -> ModalResult<Self, Error> {
         trace(
-            "word",
-            (
-                any.verify(|c: &<Input as Stream>::Token| {
-                    let c = c.as_char();
-                    c.is_alphabetic() || c == '_'
-                }),
-                take_while(0.., |c: <Input as Stream>::Token| {
-                    let c = c.as_char();
-                    c.is_alphanumeric() || c == '_'
-                }),
-            )
-                .take()
-                .map(ToString::to_string),
+            "identifier",
+            any.verify_map(|token: &SpannedToken| match &token.token {
+                Token::Identifier(s) => Some(Self::Id(s.clone())),
+                _ => None,
+            }),
         )
         .parse_next(input)
-    }
-
-    pub(crate) fn identifier<'s>(
-        input: &mut Input<'s>,
-    ) -> ModalResult<String, Error<'s, Input<'s>>> {
-        let id = trace("identifier", Self::word).parse_next(input)?;
-        if matches!(
-            id.as_ref(),
-            "and"
-                | "class"
-                | "else"
-                | "false"
-                | "for"
-                | "fun"
-                | "if"
-                | "nil"
-                | "or"
-                | "print"
-                | "return"
-                | "super"
-                | "this"
-                | "true"
-                | "var"
-                | "while"
-        ) {
-            Err(ErrMode::Backtrack(Error::from(
-                EvaluateError::ReservedWord(id),
-            )))
-        } else {
-            Ok(id)
-        }
     }
 }
 
@@ -783,13 +738,62 @@ impl std::fmt::Display for Literal {
     }
 }
 
-pub fn parse(input: &str) -> Result<Expr, Error<'_, Input<'_>>> {
-    Ok(Expr::parser.parse(Stateful::new(input, State::new(1)))?)
+pub fn parse(input: &str) -> Result<Expr, Error> {
+    let input = tokenize(input).collect::<Result<Vec<_>, _>>()?;
+    let input = TokenSlice::new(&input);
+    let result = terminated(Expr::parser, one_of(Token::Eof))
+        .parse(input)
+        .map_err(Error::from);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winnow::error::ErrMode;
+
+    #[test]
+    fn literal_parser_extracts_each_literal_variant() {
+        let cases = [
+            ("true", Literal::True),
+            ("false", Literal::False),
+            ("nil", Literal::Nil),
+            ("12.5", Literal::Number(12.5)),
+            ("\"hello\"", Literal::String("hello".into())),
+            ("orchid", Literal::Id("orchid".into())),
+        ];
+        for (source, expected) in cases {
+            let tokens = tokenize(source).collect::<Result<Vec<_>, _>>().unwrap();
+            let mut input = TokenSlice::new(&tokens);
+            assert_eq!(Literal::parser(&mut input).unwrap(), expected, "{source}");
+            assert!(matches!(input[0].token, Token::Eof));
+        }
+    }
+
+    #[test]
+    fn identifier_extracts_name_and_consumes_one_token() {
+        let tokens = tokenize("orchid;").collect::<Result<Vec<_>, _>>().unwrap();
+        let mut input = winnow::stream::TokenSlice::new(&tokens);
+        assert_eq!(
+            Literal::identifier(&mut input).unwrap(),
+            Literal::Id("orchid".into())
+        );
+        assert!(matches!(input[0].token, Token::Semicolon));
+    }
+
+    #[test]
+    fn identifier_backtracks_without_consuming_non_identifier_or_eof() {
+        let tokens = tokenize("var").collect::<Result<Vec<_>, _>>().unwrap();
+        for original in [tokens.as_slice(), &tokens[1..], &tokens[tokens.len()..]] {
+            let mut input = winnow::stream::TokenSlice::new(original);
+            assert!(matches!(
+                Literal::identifier(&mut input),
+                Err(ErrMode::Backtrack(_))
+            ));
+            assert_eq!(input.len(), original.len());
+        }
+    }
+
     #[test]
     fn test_bool() -> anyhow::Result<()> {
         let input = "true\n";
