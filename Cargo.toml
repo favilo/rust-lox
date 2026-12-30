@@ -2,9 +2,9 @@
 name = "codecrafters-interpreter"
 version = "0.1.0"
 authors = ["Codecrafters <hello@codecrafters.io>"]
-edition = "2021"
+edition = "2024"
 # Forced by codecrafters
-rust_version = "1.82.0"
+rust-version = "1.96.0"
 
 [dependencies]
 # bytes = { version = "1.10.0" }
